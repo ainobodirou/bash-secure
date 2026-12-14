@@ -5,8 +5,8 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { blockedPrompt, hasCredential, parseCommand, protectedName, sensitiveName } from "./policy.ts";
-import { keychainGet } from "./keychain.ts";
+import { blockedPrompt, hasCredential, parseCommand, parseGit, protectedName, sensitiveName } from "./policy.ts";
+import { secretGet } from "./secrets.ts";
 
 const deny = (reason: string) => `bash-secure: ${reason}.`;
 const sqliteHeader = Buffer.from("SQLite format 3\0");
@@ -54,35 +54,100 @@ async function shellFile(file: string, cwd: string, removing?: true) {
   return path;
 }
 
-async function guardedPull(args: string[], cwd: string, signal?: AbortSignal) {
+async function guardedGit([command, ...args]: string[], cwd: string, signal?: AbortSignal) {
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
-  const run = async (...argv: string[]) => (await gitExec("git", [...args, "-c", "core.fsmonitor=false", ...argv],
+  const run = async (...argv: string[]) => (await gitExec("git", ["--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+    "-c", "protocol.ext.allow=never", "-c", "commit.gpgsign=false", "-c", "push.followTags=false", ...argv],
     { cwd, env, signal, timeout: 15_000, maxBuffer: 1024 * 1024 })).stdout;
-  try {
-    const config = await run("config", "--local", "--no-includes", "--name-only", "--list", "-z");
-    if (config.split("\0").some((key) => /^(?:include(?:if)?\.|filter\.|credential\.|url\.|core\.(?:sshcommand|gitproxy|worktree)$|remote\..+\.(?:uploadpack|receivepack|vcs)$)/i.test(key))) {
-      throw new Error(deny("Git configuration requires review outside Pi"));
-    }
-    const root = (await run("rev-parse", "--show-toplevel")).trim();
-    await run("fetch", "--no-recurse-submodules", "--no-auto-gc");
-    const upstream = (await run("rev-parse", "--verify", "@{upstream}^{commit}")).trim();
-    if (!/^[0-9a-f]{40,64}$/.test(upstream)) throw new Error("Invalid upstream");
-    const changed = await run("diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", "HEAD", upstream, "--");
-    for (const file of changed.split("\0").filter(Boolean)) {
-      const path = resolve(root, file);
-      if (protectedName(path)) throw new Error(deny("Git update touches a protected file"));
+  function paths(root: string, listing: string) {
+    return listing.split("\0").filter(Boolean).map((file) => {
+      const target = resolve(root, file);
+      if (protectedName(target)) throw new Error(deny("Git operation touches a protected file"));
+      return target;
+    });
+  }
+  async function checkFiles(root: string, listing: string) {
+    for (const path of paths(root, listing)) {
       const target = await canonicalTarget(path);
       const { stat, sqlite } = await inspectFile(target);
       if (path !== target || sqlite || (stat && (!stat.isFile() || stat.nlink !== 1))) {
-        throw new Error(deny("Git update touches a protected or unsupported file"));
+        throw new Error(deny("Git operation touches a protected or unsupported file"));
       }
     }
+  }
+  try {
+    if (command === "clone") {
+      const [source, directory] = args;
+      const name = directory ?? basename(source.replace(/\/$/, "").split(":").at(-1)!).replace(/\.git$/, "");
+      if (!/^[\w][\w.-]*$/.test(name) || protectedName(name)) throw new Error(deny("Unsupported Git clone destination"));
+      const existing = await lstat(resolve(cwd, name)).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (existing) throw new Error(deny("Git clone requires a new destination"));
+      await run("clone", "--no-checkout", "--", source, name);
+      const files = await run("-C", name, "ls-tree", "-r", "--name-only", "-z", "HEAD");
+      paths(resolve(cwd, name), files);
+      return await run("-C", name, "reset", "--hard", "HEAD");
+    }
+    const config = (await run("config", "--local", "--no-includes", "--name-only", "--list", "-z")).split("\0");
+    const githubHelper = "credential.https://github.com.helper";
+    if (config.some((key) => key !== githubHelper && /^(?:include(?:if)?\.|filter\.|credential\.|url\.|core\.(?:sshcommand|gitproxy|worktree)$|extensions\.worktreeconfig$|remote\..+\.(?:uploadpack|receivepack|vcs)$)/i.test(key))) {
+      throw new Error(deny("Git configuration requires review outside Pi"));
+    }
+    if (config.includes(githubHelper) && await run("config", "--local", "--no-includes", "--get-all", "-z", githubHelper) !== "!gh auth git-credential\0") {
+      throw new Error(deny("Unsupported Git credential helper"));
+    }
+    const root = (await run("rev-parse", "--show-toplevel")).trim();
+    if (command === "status") return await run("status", ...args);
+    if (command === "add") {
+      const list = ["ls-files", "--full-name", "--cached", "--others", "--exclude-standard", "-z", "--"];
+      if (["-A", "--all"].includes(args[0]) && args.length === 1) await checkFiles(root, await run("-C", root, ...list));
+      else await checkFiles(root, await run(...list, ...args.filter((arg) => !["--all", "-A", "--"].includes(arg))));
+      return await run("add", ...args);
+    }
+    if (command === "commit") {
+      paths(root, await run("diff", "--cached", "--name-only", "--no-renames", "-z", "--"));
+      // Retain the user's Git identity without enabling global hooks, filters, or other Git config.
+      const identity = await Promise.all(["user.name", "user.email"].map(async (key) => {
+        const { stdout } = await gitExec("git", ["config", "--get", key], { cwd, signal, timeout: 5000 });
+        return `${key}=${stdout.trim()}`;
+      }));
+      return await run("-c", identity[0], "-c", identity[1], "commit", ...args);
+    }
+    if (command === "push") {
+      const upstream = ["-u", "--set-upstream"].includes(args[0]);
+      const [remote = "origin", branch = (await run("branch", "--show-current")).trim()] = args.slice(upstream ? 1 : 0);
+      if (!branch) throw new Error(deny("Git push requires a branch"));
+      const ref = `refs/heads/${branch}`;
+      paths(root, await run("log", "--format=", "--name-only", "-z", ref, "--"));
+      return await run("push", ...(upstream ? ["--set-upstream"] : []), "--", remote, `${ref}:${ref}`);
+    }
+    const remoteBranch = args[0] === "--ff-only" ? args.slice(1) : args;
+    await run("fetch", "--no-recurse-submodules", "--no-auto-gc", ...remoteBranch);
+    const targetRef = remoteBranch.length ? "FETCH_HEAD" : "@{upstream}";
+    const upstream = (await run("rev-parse", "--verify", `${targetRef}^{commit}`)).trim();
+    if (!/^[0-9a-f]{40,64}$/.test(upstream)) throw new Error("Invalid upstream");
+    const changed = await run("diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", "HEAD", upstream, "--");
+    await checkFiles(root, changed);
     return await run("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--no-rerere-autoupdate", upstream);
   } catch (error) {
     // Git errors may embed URLs or other repository configuration. Do not copy them into the transcript.
     if ((error as Error).message.startsWith("bash-secure:")) throw error;
-    throw new Error(deny("Git fetch or fast-forward failed"));
+    throw new Error(deny(`Git ${command} failed`));
   }
+}
+
+function runCommand(program: string, args: string[], cwd: string, options: Parameters<BashOperations["exec"]>[2]): ReturnType<BashOperations["exec"]> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(program, args, { cwd, encoding: "buffer", signal: options.signal,
+      timeout: (options.timeout ?? 30) * 1000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+      if (stdout.length) options.onData(stdout);
+      if (stderr.length) options.onData(stderr);
+      if (error && typeof error.code !== "number") reject(error);
+      else resolve({ exitCode: typeof error?.code === "number" ? error.code : 0 });
+    });
+    child.stdin?.end();
+  });
 }
 
 const display = (text: string) => JSON.stringify(text).replace(/[\p{Cf}\u007f-\u009f\u2028\u2029]/gu,
@@ -99,6 +164,9 @@ export default function (pi: ExtensionAPI) {
       signal?.throwIfAborted();
       const action = parseCommand(command);
       if (!action) throw new Error(deny("Protected or unsupported command"));
+      if (action.secret && process.platform !== "darwin" && process.platform !== "win32") {
+        throw new Error(deny("Stored credentials are supported only on macOS and native Windows"));
+      }
       const path = action.file && await shellFile(action.file, cwd, action.remove);
       if (action.reason) {
         if (!ctx.hasUI) throw new Error(deny("Interactive approval required"));
@@ -123,33 +191,24 @@ export default function (pi: ExtensionAPI) {
           await unlink(path!);
           return { exitCode: 0 };
         }
-        if (action.keychain) {
+        if (action.secret) {
           const deadline = AbortSignal.timeout((options.timeout ?? 30) * 1000);
           const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
-          const { url, account } = action.keychain;
-          const status = await keychainGet(url, account, signal);
+          const { url, alias } = action.secret;
+          const status = await secretGet(url, alias, signal);
           options.onData(Buffer.from(`HTTP ${status} (response body withheld)\n`));
           return { exitCode: status >= 200 && status < 300 ? 0 : 1 };
         }
         const [program, ...args] = action.args;
         if (program === "git") {
-          options.onData(Buffer.from(await guardedPull(args, cwd, options.signal)));
+          options.onData(Buffer.from(await guardedGit(args, cwd, options.signal)));
           return { exitCode: 0 };
         }
         if (program === "sqlite3") {
           args.unshift("-safe");
           if (path) args[4] = path;
         }
-        return new Promise((resolve, reject) => {
-          const child = execFile(program, args, { cwd, encoding: "buffer", signal: options.signal,
-            timeout: (options.timeout ?? 30) * 1000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
-            if (stdout.length) options.onData(stdout);
-            if (stderr.length) options.onData(stderr);
-            if (error && typeof error.code !== "number") reject(error);
-            else resolve({ exitCode: typeof error?.code === "number" ? error.code : 0 });
-          });
-          child.stdin?.end();
-        });
+        return runCommand(program, args, cwd, options);
       } };
     });
     pending = decision.then(() => {}, () => {});
@@ -159,7 +218,7 @@ export default function (pi: ExtensionAPI) {
   const bash = createBashToolDefinition(process.cwd());
   pi.registerTool({
     ...bash,
-    description: "Run a literal guarded command: pwd, ls, rm FILE, read-only sqlite3 FILE 'SELECT ...', git pull, ssh HOST, curl URL, or curl --keychain ACCOUNT HTTPS_URL (macOS, status only). No shell expansion, scripts, pipes, or redirects.",
+    description: "Run a literal guarded command: pwd, ls, rm FILE, read-only sqlite3 FILE 'SELECT ...', git pull/status/add/commit/push/clone (approval required), ssh HOST, curl URL, or curl --secret ALIAS HTTPS_URL (macOS/Windows, status only). No shell expansion, scripts, pipes, or redirects.",
     async execute(id, params, signal, onUpdate, ctx) {
       const operations = await authorize(params.command, ctx.cwd, ctx, signal);
       return createBashToolDefinition(ctx.cwd, { operations, exposeSessionEnvironment: false }).execute(id, params, signal, onUpdate, ctx);
@@ -169,6 +228,8 @@ export default function (pi: ExtensionAPI) {
   pi.on("user_bash", async (event, ctx) => {
     // Returning a result would make Pi record the original command, including the credential.
     if (hasCredential(event.command)) throw new Error(deny("Manual command withheld: possible credential"));
+    const git = parseGit(event.command);
+    if (git) return { operations: { exec: (_command, _cwd, options) => runCommand("git", git, event.cwd, options) } };
     try {
       return { operations: await authorize(event.command, event.cwd, ctx) };
     } catch (error) {

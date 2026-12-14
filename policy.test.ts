@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { blockedPrompt, parseCommand, protectedName } from "./policy.ts";
+import { blockedPrompt, parseCommand, parseGit, protectedName } from "./policy.ts";
 
 test("protected names include secrets, database sidecars, and backups", () => {
   for (const path of [".env", "app/.env.local", "settings.json", "config/service.py", "db.sqlite-wal", "db.db", "save.bak", "db.sql.gz", "backup/report.txt", "foo~"]) {
@@ -21,6 +21,24 @@ test("approval is required for every supported risky command, not the narrow mem
   }
   assert.ok(parseCommand("sqlite3 :memory: 'SELECT 1;'")?.args.length);
   assert.equal(parseCommand("sqlite3 :memory: 'SELECT 1;'")?.reason, undefined);
+});
+
+test("manual Git accepts literal arguments, while supported agent Git always has an approval reason", () => {
+  assert.deepEqual(parseGit('git commit -m "notes | status"'), ["commit", "-m", "notes | status"]);
+  assert.deepEqual(parseGit("git push --force-with-lease"), ["push", "--force-with-lease"]);
+  assert.deepEqual(parseGit('git -C "/tmp/work tree" --no-pager diff HEAD'), ["-C", "/tmp/work tree", "--no-pager", "diff", "HEAD"]);
+  for (const command of ["git", "git --version", "git diff HEAD", "git log -1", "git config --list"]) {
+    assert.ok(parseGit(command), command);
+    assert.equal(parseCommand(command), undefined, command);
+  }
+  for (const command of ["git status && cat .env", "git status > report.txt", "git add $(pwd)", "git status\ngit push", "git status --short;git push", 'git add "$HOME"']) {
+    assert.equal(parseGit(command), undefined, command);
+    assert.equal(parseCommand(command), undefined, command);
+  }
+  for (const command of ["git pull origin main", "git status --short", "git add .", 'git commit -m "Update docs"', "git push -u origin main", "git clone https://example.invalid/repo.git"]) {
+    assert.ok(parseCommand(command)?.reason, command);
+  }
+  assert.equal(parseCommand("git push --force-with-lease"), undefined);
 });
 
 test("raw passwords, tokens, SQL, and database connection strings are withheld", () => {

@@ -24,6 +24,11 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
   git(remote, "add", "tracked.txt");
   git(remote, "commit", "-m", "initial");
   git(temp, "clone", remote, cwd);
+  git(cwd, "config", "user.name", "Bash Secure Test");
+  git(cwd, "config", "user.email", "test@example.invalid");
+  const publish = join(temp, "publish.git");
+  git(temp, "init", "--bare", "--initial-branch=main", publish);
+  git(cwd, "remote", "add", "publish", publish);
   writeFileSync(join(remote, "tracked.txt"), "v2");
   git(remote, "commit", "-am", "update");
 
@@ -47,7 +52,25 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
     t.after(() => server.close());
   }
   const port = (server: typeof http | typeof ssh) => (server.address() as { port: number }).port;
-  const child = spawn("pi", ["--mode", "rpc", "--offline", "--agent-dir", join(temp, "pi"), "--no-session", "--no-extensions", "--no-skills", "-e", fileURLToPath(new URL("index.ts", import.meta.url))], {
+  // Drive the actual registered agent tool without a provider. The test-only RPC bridge is not shipped as a Pi extension.
+  const bridge = join(temp, "test-bridge.ts");
+  writeFileSync(bridge, `
+    import load from ${JSON.stringify(fileURLToPath(new URL("index.ts", import.meta.url)))};
+    export default function (pi) {
+      let tool;
+      pi.on("user_bash", async (event, ctx) => {
+        if (!event.command.startsWith("agent-test: ")) return;
+        try {
+          const answer = await tool.execute("test", { command: event.command.slice(12) }, ctx.signal, undefined, ctx);
+          return { result: { output: answer.content.map((part) => part.text).join("\\n"), exitCode: 0, cancelled: false, truncated: false } };
+        } catch (error) {
+          return { result: { output: error.message, exitCode: undefined, cancelled: true, truncated: false } };
+        }
+      });
+      load(Object.assign(Object.create(pi), { registerTool(definition) { tool = definition; pi.registerTool(definition); } }));
+    }
+  `);
+  const child = spawn("pi", ["--mode", "rpc", "--offline", "--agent-dir", join(temp, "pi"), "--no-session", "--no-extensions", "--no-skills", "-e", bridge], {
     cwd, env: { ...env, BASH_SECURE_APPROVAL_MS: "800" }, stdio: "pipe",
   });
   t.after(() => { child.stdin.end(); child.kill(); rmSync(temp, { recursive: true, force: true }); });
@@ -79,7 +102,7 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
   const decide = async (id: string, command: string, allow: boolean, exclude = false) => {
     bash(id, command, exclude);
     const approval = await dialog();
-    assert.ok(approval.title.includes(JSON.stringify(command)), approval.title);
+    assert.ok(approval.title.includes(JSON.stringify(command.replace(/^agent-test: /, ""))), approval.title);
     assert.deepEqual(approval.options, ["Deny", "Allow once"]);
     choose(approval.id, allow);
     const result = await bashResult(id);
@@ -102,7 +125,7 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
   const sql = "sqlite3 data.db 'SELECT name FROM items;'";
   const curl = `curl http://127.0.0.1:${port(http)}/`;
   const connect = `ssh -p ${port(ssh)} 127.0.0.1`;
-  for (const [i, command] of [sql, curl, connect, "git pull"].entries()) {
+  for (const [i, command] of [sql, curl, connect, "agent-test: git pull"].entries()) {
     const id = `timeout-${i}`;
     bash(id, command);
     const approval = await dialog();
@@ -119,7 +142,16 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
   await decide("rm-yes", "rm ordinary.txt", true);
   assert.equal(existsSync(file("ordinary.txt")), false);
 
-  await decide("keychain-no", `curl --keychain test-fixture https://127.0.0.1:${port(http)}/`, false);
+  const stored = `curl --secret test-fixture https://127.0.0.1:${port(http)}/`;
+  if (process.platform === "darwin" || process.platform === "win32") {
+    await decide("secret-no", stored, false);
+  } else {
+    bash("secret-unavailable", stored);
+    const result = await bashResult("secret-unavailable");
+    assert.equal(result.cancelled, true);
+    assert.match(result.output, /only on macOS and native Windows/);
+    noDialog();
+  }
   await decide("curl-no", curl, false);
   assert.equal(httpHits, 0);
   assert.match((await decide("curl-yes", curl, true)).output, /HTTP_TEST_REPLY/);
@@ -129,17 +161,49 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
   const probe = await decide("ssh-yes", connect, true);
   assert.equal(sshHits, 1);
   assert.notEqual(probe.exitCode, 0); // The loopback probe is not a trusted SSH server.
-  await decide("git-no", "git pull", false);
+  await decide("git-no", "agent-test: git pull", false);
   assert.equal(read("tracked.txt"), "v1");
-  assert.equal((await decide("git-yes", "git pull", true)).exitCode, 0);
+  assert.equal((await decide("git-yes", "agent-test: git pull", true)).exitCode, 0);
   assert.equal(read("tracked.txt"), "v2");
+
+  writeFileSync(file("agent.txt"), "agent fixture");
+  for (const [i, command] of ["git status --short", "git add agent.txt", 'git commit -m "agent Git commit"',
+    "git push publish main", `git clone ${publish} agent-clone`].entries()) {
+    await decide(`agent-git-no-${i}`, `agent-test: ${command}`, false);
+    await decide(`agent-git-yes-${i}`, `agent-test: ${command}`, true);
+  }
+  assert.equal(read("agent-clone/agent.txt"), "agent fixture");
+  bash("agent-protected-add", "agent-test: git add .env");
+  choose((await dialog()).id, true);
+  assert.match((await bashResult("agent-protected-add")).output, /protected file/);
+
+  writeFileSync(file("manual.txt"), "manual fixture");
+  git(cwd, "config", "branch.main.remote", "publish");
+  git(cwd, "config", "branch.main.merge", "refs/heads/main");
+  for (const [i, command] of ["git status --short", "git add manual.txt", 'git commit -m "manual Git commit"',
+    "git push publish main", "git pull", `git clone ${publish} manual-clone`].entries()) {
+    bash(`manual-git-${i}`, command, i % 2 === 0);
+    const result = await bashResult(`manual-git-${i}`);
+    assert.equal(result.exitCode, 0, result.output);
+    noDialog();
+  }
+  assert.equal(read("manual-clone/manual.txt"), "manual fixture");
+  writeFileSync(file("manual-clone/manual.txt"), "review this diff\n");
+  bash("manual-diff", 'git -C "manual-clone" --no-pager diff HEAD', true);
+  const diff = await bashResult("manual-diff");
+  assert.equal(diff.exitCode, 0, diff.output);
+  assert.match(diff.output, /\+review this diff/);
+  noDialog();
+  bash("agent-diff", "agent-test: git diff HEAD");
+  assert.equal((await bashResult("agent-diff")).cancelled, true);
+  noDialog();
+  git(cwd, "config", "branch.main.remote", "origin");
   writeFileSync(join(remote, ".env"), "incoming protected change");
   git(remote, "add", ".env");
   git(remote, "commit", "-m", "protected update");
-  bash("git-protected", "git pull");
+  bash("git-protected", "agent-test: git pull");
   choose((await dialog()).id, true);
-  const protectedPull = await reply("git-protected");
-  assert.equal(protectedPull.success, false);
+  assert.match((await bashResult("git-protected")).output, /protected file/);
   assert.equal(read(".env"), "fixture .env");
 
   for (let i = 1; i <= 4; i++) bash(`seq${i}`, `rm seq${i}.txt`);

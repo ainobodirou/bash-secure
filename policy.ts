@@ -7,7 +7,9 @@ const credentials = /\b(?:[\w-]*(?:password|passwd|passphrase|secret|token)|api[
 const sql = /\b(?:select\s+[^;]{1,2048}?\s+from\s+[\w"`\[]|select\s+(?:\d+|\*)\s*;|insert\s+into\s+\w+|update\s+\w+\s+set\b|delete\s+from\s+\w+|(?:drop|alter|create)\s+(?:table|database)\s+\w+|attach\s+database\b)/i;
 
 export function hasCredential(text: string): boolean {
-  return credentials.test(text) || connection.test(text);
+  // In this syntax --secret takes an alias, but still scan the alias and URL for recognizable credentials.
+  const input = text.replace(/(\bcurl[ \t]+)--secret[ \t]+(?=[a-z0-9][a-z0-9_.-]{0,63}[ \t]+https:\/\/)/gi, "$1");
+  return credentials.test(input) || connection.test(input);
 }
 
 export function blockedPrompt(text: string): boolean {
@@ -22,25 +24,60 @@ export function sensitiveName(path: string): boolean {
   return sensitive.test(path);
 }
 
-type Action = { args: string[]; reason?: string; file?: string; remove?: true; keychain?: { url: URL; account: string } };
+type Action = { args: string[]; reason?: string; file?: string; remove?: true; secret?: { url: URL; alias: string } };
+
+export function parseGit(raw: string): string[] | undefined {
+  if (/[\r\n\x00]/.test(raw) || hasCredential(raw)) return;
+  const command = raw.trim();
+  if (!/^git(?=[ \t]|$)/.test(command)) return;
+  const args: string[] = [];
+  const word = /[ \t]+(?:"([^"\\$`]*)"|'([^']*)'|([^\s'"\\$`|;&<>()]+))/y;
+  word.lastIndex = 3;
+  while (word.lastIndex < command.length) {
+    const match = word.exec(command);
+    if (!match) return;
+    args.push(match[1] ?? match[2] ?? match[3]);
+  }
+  return args;
+}
+
+export function supportedAgentGit([command, ...args]: string[]): boolean {
+  switch (command) {
+    case "pull": {
+      const positional = args[0] === "--ff-only" ? args.slice(1) : args;
+      return positional.length === 0 || (positional.length === 2 && positional.every((arg) => /^[\w][\w./-]*$/.test(arg)));
+    }
+    case "status": return args.every((arg) => ["--short", "-s", "--branch", "-b", "--porcelain"].includes(arg));
+    case "add": return args.length > 0 && args.every((arg, i) =>
+      (i === 0 && ["--", "--all", "-A"].includes(arg)) || /^[\w.][\w./ -]*$/.test(arg));
+    case "commit": return args.length === 2 && args[0] === "-m" && !!args[1].trim();
+    case "push": {
+      const positional = ["-u", "--set-upstream"].includes(args[0]) ? args.slice(1) : args;
+      return positional.length <= 2 && positional.every((arg) => /^[\w][\w./-]*$/.test(arg));
+    }
+    case "clone": return (args.length === 1 || args.length === 2) &&
+      /^(?:https:\/\/[^\s]+|ssh:\/\/[^\s]+|[\w.-]+@[\w.-]+:[\w./-]+|[\w./-]+)$/.test(args[0]) && !args[0].startsWith("-") &&
+      (args.length === 1 || /^[\w][\w.-]*$/.test(args[1]));
+    default: return false;
+  }
+}
 
 // Parse only literal supported forms; nothing here is executed through a shell.
 export function parseCommand(raw: string): Action | undefined {
   if (/[\r\n\x00]/.test(raw) || hasCredential(raw)) return;
   const command = raw.trim();
   if (command === "pwd" || command === "ls") return { args: [command] };
-  if (command === "git pull" || command === "git pull --ff-only") {
-    return { args: ["git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never"], reason: "Git pull (fast-forward only)" };
-  }
-  const curl = /^curl[ \t]+(?:--keychain[ \t]+([a-z0-9][a-z0-9_.-]{0,63})[ \t]+)?(https?:\/\/[^\s'"`$\\|;&<>]+)$/i.exec(command);
+  const git = parseGit(command);
+  if (git && supportedAgentGit(git)) return { args: ["git", ...git], reason: `Git ${git[0]}` };
+  const curl = /^curl[ \t]+(?:(?:--secret|--keychain)[ \t]+([a-z0-9][a-z0-9_.-]{0,63})[ \t]+)?(https?:\/\/[^\s'"`$\\|;&<>]+)$/i.exec(command);
   if (curl) {
     try {
-      const [, account, rawUrl] = curl;
+      const [, alias, rawUrl] = curl;
       const url = new URL(rawUrl);
       if (url.username || url.password) return;
-      if (account) {
+      if (alias) {
         if (url.protocol !== "https:" || url.hash) return;
-        return { args: [], keychain: { url, account }, reason: `Keychain bearer token for ${url.origin}` };
+        return { args: [], secret: { url, alias }, reason: `Stored bearer token for ${url.origin}` };
       }
       return { args: ["curl", "-q", "--globoff", "--proto", "=http,https", "--", rawUrl], reason: "HTTP GET" };
     } catch { return; }

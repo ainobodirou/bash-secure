@@ -41,6 +41,8 @@ with tempfile.TemporaryDirectory(prefix="bs-tui-") as folder:
 
     try:
         until(b"loaded resources")
+        os.write(master, b"!git --version\r")
+        until(b"git version ")
         os.write(master, b"!cat .env\r")
         assert b"FAKE_TUI_SECRET" not in until(b"Protected or unsupported command")
         assert secret.read_text() == "FAKE_TUI_SECRET"
