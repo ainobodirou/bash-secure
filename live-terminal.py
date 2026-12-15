@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="bs-tui-") as folder:
         raise AssertionError((needle, data[-2000:]))
 
     try:
-        until(b"loaded resources")
+        until("○ 🛡️ Bash Secure: ON".encode())
         os.write(master, b"!git --version\r")
         until(b"git version ")
         os.write(master, b"!cat .env\r")

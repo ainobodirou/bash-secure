@@ -154,6 +154,19 @@ const display = (text: string) => JSON.stringify(text).replace(/[\p{Cf}\u007f-\u
   (char) => `\\u{${char.codePointAt(0)!.toString(16)}}`);
 
 export default function (pi: ExtensionAPI) {
+  function showStatus(ctx: ExtensionContext, running: boolean) {
+    if (ctx.mode !== "tui") return;
+    const circle = running ? ctx.ui.theme.fg("accent", "●") : ctx.ui.theme.fg("dim", "○");
+    ctx.ui.setStatus("bash-secure", `${circle} 🛡️ Bash Secure: ON`);
+  }
+
+  pi.on("session_start", (_event, ctx) => showStatus(ctx, false));
+  pi.on("agent_start", (_event, ctx) => showStatus(ctx, true));
+  pi.on("agent_end", (_event, ctx) => showStatus(ctx, false));
+  pi.on("session_shutdown", (_event, ctx) => {
+    if (ctx.mode === "tui") ctx.ui.setStatus("bash-secure", undefined);
+  });
+
   const configuredTimeout = Number(process.env.BASH_SECURE_APPROVAL_MS);
   const timeout = Number.isSafeInteger(configuredTimeout) && configuredTimeout > 0 && configuredTimeout <= 60_000
     ? configuredTimeout : 30_000;
