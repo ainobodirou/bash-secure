@@ -3,17 +3,25 @@
 Bash-secure is an extension for Pi harness that guards agents from executing malicious bash commands:
 
 The guard allows: 
-* 'pwd' & 'ls',
-* Read-only SQL queries
-* Ordinary file removal
-* Git commands from user input
+* regular agent prompts featuring:
+  * regular bash commands
+  * user-entered git commands
+  * read/edit on unprotected files
 
 The guard requires one-time approval for:
-* Git commands executed by agent
-* Establishing SSH connections
-* Sending HTTP(S) requests
+* Possible secret labels or SQL-like syntax in chat prompt
+* Recognized SSH connections, HTTP(S) GETs, stored-token HTTP requests
+* SQL queries against a file
+* Ordinary file removal
+* Node runs
+* Agent-executed git commands
 
-Denial or timeout cancels the command. Bash-secure also recognized sensitive files such as environment or settings files, database dumps and deletions, recognized backups - access cannot be unlocked by approval and unsupported shell forms are denied.
+The guard blocks with no override:
+* Recognized plaintext credentials or connection strings in commands
+* Direct DB writes, dumps, or deletion
+* Reading/writing or editing recognized protected files or backups (e.g DB dumps, .env/settings files)
+
+Timeout or denial cancels the command.
 
 Pi loads the bash-secure  from `~/.pi/agent/extensions/bash-secure.ts` in every normal session. Run `/reload` in an open session to pick it up. Use `/skill:bash-secure` for guidance; the skill itself does not enforce approvals.
 
@@ -24,22 +32,37 @@ export { default } from "../skills/bash-secure/index.ts";
 ```
 
 
-## macOS Keychain
+## GET Requests with secrets - macOS keychain & Windows credential manager
 
-For an authenticated HTTPS , add a **generic password** item in Keychain Access. Set its item name (service) to `bash-secure:https://api.example.com`, account to an alias such as `project-api`, and password to the bearer token. Use the exact HTTPS origin, including any non-default port, with no path or trailing slash. Enter the token in Keychain Access, not in Pi or a setup command.
+For using the secrets securely, for example, supplying a bearer token for a curl web request:
+# On macOS:
 
-Inside Pi:
+ Create a generic password in Keychain Access:
+ - Item name: bash-secure:https://api.example.com
+ - Account: test-api
+ - Password: your bearer token
 
-```text
-!curl --keychain project-api https://api.example.com/health
-```
-This is a custom command understood by the guard, not a stock `curl` flag. Pi asks for approval before looking up the item. If macOS prompts for Keychain access, use **Allow** for that request rather than **Always Allow**. The token is sent only in the HTTPS Authorization header to that origin. There are no redirects, and only the HTTP status is returned to Pi. Plaintext credentials in prompts and direct Keychain extraction commands are still blocked when recognized.
+ Then run in Pi:
 
-## Checks
+ ```text
+   !curl --secret test-api https://api.example.com/health
+ ```
 
-```sh
-cd ~/.pi/agent/skills/bash-secure
-node --test policy.test.ts keychain.test.ts live.test.ts
-python3 live-terminal.py
-```
-Secret and backup detection is heuristic; use OS isolation when you need an enforcement boundary.
+ If you approve, Pi sends the token only to that HTTPS origin, follows no redirects, and shows only the HTTP status. The token never appears in the command or its output. 
+
+# On Windows: open Credential Manager → Windows Credentials → Add a generic credential. Enter:
+
+Open Credential Manager → Windows Credentials → Add a generic credential. Enter:
+ - Internet or network address: bash-secure:https://api.example.com/test-api
+ - User name: test-api
+ - Password: your bearer token
+
+ Then run the same command in Pi:
+
+ ```text
+   !curl --secret test-api https://api.example.com/health
+ ```
+
+ Pi asks before reading the credential. On approval, Pi sends to the HTTPS origin. No redirects are followed and only the HTTP status is shown. Token then appears in the command, its output or session history. 
+ This currently supports only GET requests.
+
