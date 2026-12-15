@@ -52,7 +52,9 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
     t.after(() => server.close());
   }
   const port = (server: typeof http | typeof ssh) => (server.address() as { port: number }).port;
-  // Drive the actual registered agent tool without a provider. The test-only RPC bridge is not shipped as a Pi extension.
+  // Drive the actual registered tool and input hooks without sending anything to a model.
+  const harmlessPrompt = "How does a bearer token work?";
+  const approvedPrompt = "password=FAKE_RPC_w7AZv9qPJ6nH2f";
   const bridge = join(temp, "test-bridge.ts");
   writeFileSync(bridge, `
     import load from ${JSON.stringify(fileURLToPath(new URL("index.ts", import.meta.url)))};
@@ -68,6 +70,11 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
         }
       });
       load(Object.assign(Object.create(pi), { registerTool(definition) { tool = definition; pi.registerTool(definition); } }));
+      pi.on("input", (event, ctx) => {
+        if (!${JSON.stringify([harmlessPrompt, approvedPrompt])}.includes(event.text)) return;
+        ctx.ui.notify("Test bridge received the unchanged prompt", "info");
+        return { action: "handled" };
+      });
     }
   `);
   const child = spawn("pi", ["--mode", "rpc", "--offline", "--agent-dir", join(temp, "pi"), "--no-session", "--no-extensions", "--no-skills", "-e", bridge], {
@@ -109,6 +116,19 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
     assert.equal(result.cancelled, !allow, JSON.stringify(result));
     return result;
   };
+
+  writeFileSync(file("review.test.mjs"), 'import { test } from "node:test"; test("clean fixture", () => {});');
+  bash("clean-node-test", "node --test review.test.mjs");
+  assert.equal((await bashResult("clean-node-test")).exitCode, 0);
+  noDialog();
+  writeFileSync(file("review.mjs"), '// curl https://example.invalid\nconsole.log("NODE_REVIEW_FIXTURE");');
+  assert.doesNotMatch((await decide("flagged-node-no", "node review.mjs", false)).output, /NODE_REVIEW_FIXTURE/);
+  assert.match((await decide("flagged-node-yes", "node review.mjs", true)).output, /NODE_REVIEW_FIXTURE/);
+  bash("flagged-node-inline", "node -e 'console.log(\"SELECT name FROM customers;\")'");
+  const inlineApproval = await dialog();
+  assert.match(inlineApproval.title, /inline source withheld/);
+  assert.doesNotMatch(inlineApproval.title, /customers/);
+  assert.equal((await bashResult("flagged-node-inline")).cancelled, true);
 
   for (const [i, command] of ["cat .env", "cat settings.json", "echo replaced > .env", "echo replaced > settings.json", "grep fixture .env", "sqlite3 data.db .dump", "rm data.db", "rm renamed-data", "rm copy.bak", "rm data.sql.gz", "rm alias.txt"].entries()) {
     const id = `blocked-${i}`;
@@ -180,7 +200,8 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
   writeFileSync(file("manual.txt"), "manual fixture");
   git(cwd, "config", "branch.main.remote", "publish");
   git(cwd, "config", "branch.main.merge", "refs/heads/main");
-  for (const [i, command] of ["git status --short", "git add manual.txt", 'git commit -m "manual Git commit"',
+  const multilineMessage = "manual Git commit\n\nPreserve the body.";
+  for (const [i, command] of ["git status --short", "git add manual.txt", `git commit -m "${multilineMessage}" --\n  manual.txt`,
     "git push publish main", "git pull", `git clone ${publish} manual-clone`].entries()) {
     bash(`manual-git-${i}`, command, i % 2 === 0);
     const result = await bashResult(`manual-git-${i}`);
@@ -188,6 +209,7 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
     noDialog();
   }
   assert.equal(read("manual-clone/manual.txt"), "manual fixture");
+  assert.equal(git(cwd, "log", "-1", "--format=%B").toString().trim(), multilineMessage);
   writeFileSync(file("manual-clone/manual.txt"), "review this diff\n");
   bash("manual-diff", 'git -C "manual-clone" --no-pager diff HEAD', true);
   const diff = await bashResult("manual-diff");
@@ -222,12 +244,23 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
   }
   assert.deepEqual([1, 2, 3, 4].map((i) => existsSync(file(`seq${i}.txt`))), [true, false, true, false]);
 
-  const secrets = ["password=FAKE_RPC_PASSWORD", "Bearer FAKE_RPC_TOKEN", "postgresql://test:FAKE_RPC_CREDENTIAL@localhost/db", "from the vault: password=FAKE_RPC_VAULT"];
-  for (const [i, message] of secrets.entries()) {
-    send({ type: "prompt", id: `secret-${i}`, message });
-    await next((m) => m.type === "extension_ui_request" && m.method === "notify" && m.message.includes("Prompt withheld"));
-    const response = await reply(`secret-${i}`);
-    assert.equal(response.data?.disposition, "handled", JSON.stringify(response));
+  const notice = (text: string) => next((m) => m.type === "extension_ui_request" && m.method === "notify" && m.message.includes(text));
+  send({ type: "prompt", id: "harmless", message: harmlessPrompt });
+  await notice("Test bridge received the unchanged prompt");
+  assert.equal((await reply("harmless")).data?.disposition, "handled");
+  noDialog();
+  const prompts = [approvedPrompt, `Fake example: ghp_${"A".repeat(24)}`, "SELECT name FROM FAKE_RPC_TABLE;"];
+  for (const [i, message] of prompts.entries()) {
+    const id = `secret-${i}`;
+    send({ type: "prompt", id, message });
+    const approval = await dialog();
+    assert.match(approval.title, /Send the original prompt to the model/);
+    assert.ok(!approval.title.includes(message));
+    assert.deepEqual(approval.options, ["Deny", "Allow once"]);
+    if (i !== 2) choose(approval.id, i === 0);
+    await notice(i === 0 ? "Test bridge received the unchanged prompt" : "Prompt withheld");
+    assert.equal((await reply(id)).data?.disposition, "handled");
+    if (i === 2) choose(approval.id, true);
   }
   bash("manual-secret", "echo password=FAKE_MANUAL_PASSWORD");
   assert.equal((await reply("manual-secret")).success, false);

@@ -3,17 +3,42 @@ const sensitive = /(?:^|[^\w.-])(?:\.env(?:[._-][\w.-]+|rc)?|\.?config(?:uration
 const database = /\.(?:db(?:3)?|sqlite(?:3)?)(?:-(?:wal|shm|journal))?(?=$|[/\\])/i;
 const backup = /(?:^|[/\\._-])(?:backups?|dumps?)(?=$|[/\\._-])|(?:\.(?:bak|bkp|backup|dump|old|orig|sql)(?:\.(?:gz|xz|zip|bz2|zst))?|~)(?=$|[/\\])/i;
 const connection = /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|mssql|sqlserver|oracle):\/\/[^\s]+|\b(?:jdbc:[\w:]+:|(?:connection[_ -]?string|database[_ -]?url|dsn)["']?\s*[:=]\s*)\S+|\b(?:server|host|data source)\s*=\s*[^;\r\n]+;\s*(?:database|initial catalog|user id|uid)\s*=|\bhost\s*=\s*\S+\s+(?:port\s*=\s*\d+\s+)?(?:dbname|user)\s*=/i;
-const credentials = /\b(?:[\w-]*(?:password|passwd|passphrase|secret|token)|api[_ -]?key|private[_ -]?key)["']?\s*(?:[:=]|\bis\b)\s*\S|--(?:password|passwd|api-key|token|secret)\s+\S|\bbearer\s+\S+|\b[a-z][\w+.-]*:\/\/[^\s/:@]+:[^\s/@]+@|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|sk-[A-Za-z0-9_-]{20,})\b/i;
+const credentials = /\b(?:[\w-]*(?:password|passwd|passphrase|secret|token)|api[_ -]?key|private[_ -]?key)["']?\s*(?:[:=]|\bis\b)\s*\S|--(?:password|passwd|api-key|token|secret)\s+\S|\bbearer\s+\S+|\b[a-z][\w+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i;
+const credentialSignature = /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|sk-[A-Za-z0-9_-]{20,})\b/i;
+const labelledValue = /(?:\b(?:[\w-]*(?:password|passwd|passphrase|secret|token)|api[_ -]?key|private[_ -]?key)["']?\s*(?:[:=]|\bis\b)\s*|(?:--(?:password|passwd|api-key|token|secret)|\bbearer)\s+)["'`]?([^\s"'`,;<>]+)/gi;
+const urlPassword = /\b[a-z][\w+.-]*:\/\/[^\s/:@]+:([^\s/@]+)@/gi;
 const sql = /\b(?:select\s+[^;]{1,2048}?\s+from\s+[\w"`\[]|select\s+(?:\d+|\*)\s*;|insert\s+into\s+\w+|update\s+\w+\s+set\b|delete\s+from\s+\w+|(?:drop|alter|create)\s+(?:table|database)\s+\w+|attach\s+database\b)/i;
 
+// In this syntax --secret takes an alias, not a value supplied to the request.
+const storedAliasFlag = /(\bcurl[ \t]+)--secret[ \t]+(?=[a-z0-9][a-z0-9_.-]{0,63}[ \t]+https:\/\/)/gi;
+
 export function hasCredential(text: string): boolean {
-  // In this syntax --secret takes an alias, but still scan the alias and URL for recognizable credentials.
-  const input = text.replace(/(\bcurl[ \t]+)--secret[ \t]+(?=[a-z0-9][a-z0-9_.-]{0,63}[ \t]+https:\/\/)/gi, "$1");
-  return credentials.test(input) || connection.test(input);
+  const input = text.replace(storedAliasFlag, "$1");
+  return credentials.test(input) || credentialSignature.test(input) || connection.test(input);
+}
+
+function highEntropy(value: string): boolean {
+  if (value.length < 12) return false;
+  const counts = new Map<string, number>();
+  const chars = Array.from(value);
+  for (const char of chars) counts.set(char, (counts.get(char) ?? 0) + 1);
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const p = count / chars.length;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy >= 3.3;
 }
 
 export function blockedPrompt(text: string): boolean {
-  return hasCredential(text) || sql.test(text);
+  if (credentialSignature.test(text) || sql.test(text)) return true;
+  const input = text.replace(storedAliasFlag, "$1");
+  for (const pattern of [labelledValue, urlPassword]) {
+    for (const [, value] of input.matchAll(pattern)) {
+      if (highEntropy(value.replace(/[.!?]+$/, ""))) return true;
+    }
+  }
+  return false;
 }
 
 export function protectedName(path: string): boolean {
@@ -24,21 +49,67 @@ export function sensitiveName(path: string): boolean {
   return sensitive.test(path);
 }
 
-type Action = { args: string[]; reason?: string; file?: string; remove?: true; secret?: { url: URL; alias: string } };
+type Action = {
+  args: string[];
+  reason?: string;
+  file?: string;
+  remove?: true;
+  secret?: { url: URL; alias: string };
+  scripts?: string[];
+  inline?: string;
+};
 
-export function parseGit(raw: string): string[] | undefined {
-  if (/[\r\n\x00]/.test(raw) || hasCredential(raw)) return;
+function literalArgs(raw: string, program: string): string[] | undefined {
   const command = raw.trim();
-  if (!/^git(?=[ \t]|$)/.test(command)) return;
+  if (!command.startsWith(program) || !/^[ \t\r\n]?$/.test(command[program.length] ?? "")) return;
   const args: string[] = [];
-  const word = /[ \t]+(?:"([^"\\$`]*)"|'([^']*)'|([^\s'"\\$`|;&<>()]+))/y;
-  word.lastIndex = 3;
+  // Line breaks between arguments never start a second process.
+  const word = /(?:[ \t\r\n]|\\\r?\n)+(?:"([^"\\$`]*)"|'([^']*)'|([^\s'"\\$`|;&<>()]+))/y;
+  word.lastIndex = program.length;
   while (word.lastIndex < command.length) {
     const match = word.exec(command);
     if (!match) return;
     args.push(match[1] ?? match[2] ?? match[3]);
   }
   return args;
+}
+
+export function parseGit(raw: string): string[] | undefined {
+  if (raw.includes("\0") || hasCredential(raw)) return;
+  return literalArgs(raw, "git");
+}
+
+const sourceFile = /^(?!-)[^*?\[\]{}]+\.(?:[cm]?[jt]s)$/i;
+
+function developmentCommand(command: string): Action | undefined {
+  const node = literalArgs(command, "node");
+  if (node) {
+    const [option, ...rest] = node;
+    const args = ["node", ...node];
+    if (node.length === 1 && ["--version", "-v"].includes(option)) return { args };
+    if (["-e", "--eval"].includes(option) && rest.length === 1) return { args, inline: rest[0] };
+    if (option === "--test" && rest.length && rest.every((path) => sourceFile.test(path))) return { args, scripts: rest };
+    if (sourceFile.test(option ?? "")) return { args, scripts: [option] };
+  }
+  const python = literalArgs(command, "python3");
+  if (python?.length === 1 && /(?:^|[/\\])live-terminal\.py$/.test(python[0])) {
+    return { args: ["python3", "-I", python[0]], scripts: python };
+  }
+}
+
+// shortcut: scans source text, not what it loads or does at runtime; use process isolation to enforce those actions.
+export function sourceRisks(source: string): string[] {
+  const risks: string[] = [];
+  if (hasCredential(source) || blockedPrompt(source)) risks.push("possible credentials or SQL");
+  if (source.split(/[\s'"`,;=()[\]{}]+/).some(protectedName)) risks.push("protected-file reference");
+  if (/\b(?:curl|fetch|wget|ssh|https?|net|tls|XMLHttpRequest|WebSocket|sqlite3?|psql|mysql|child_process|subprocess)\b|\b(?:exec(?:File)?(?:Sync)?|spawn(?:Sync)?|unlink(?:Sync)?|rmdir(?:Sync)?|rm(?:Sync)?)\s*\(|\bprocess\.env\b/i.test(source)) {
+    risks.push("network, database, subprocess, deletion, or environment access");
+  }
+  const modules = source.matchAll(/\b(?:from\s*|import\s*)(["'])([^"']+)\1/g);
+  if (/\b(?:require|import|eval|Function)\s*\(/.test(source) || Array.from(modules).some(([, , module]) => !/^node:(?:assert(?:\/strict)?|test|path|url|util)$/.test(module))) {
+    risks.push("unreviewed imports or dynamic code");
+  }
+  return risks;
 }
 
 export function supportedAgentGit([command, ...args]: string[]): boolean {
@@ -69,6 +140,8 @@ export function parseCommand(raw: string): Action | undefined {
   if (command === "pwd" || command === "ls") return { args: [command] };
   const git = parseGit(command);
   if (git && supportedAgentGit(git)) return { args: ["git", ...git], reason: `Git ${git[0]}` };
+  const development = developmentCommand(command);
+  if (development) return development;
   const curl = /^curl[ \t]+(?:(?:--secret|--keychain)[ \t]+([a-z0-9][a-z0-9_.-]{0,63})[ \t]+)?(https?:\/\/[^\s'"`$\\|;&<>]+)$/i.exec(command);
   if (curl) {
     try {

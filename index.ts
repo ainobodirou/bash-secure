@@ -1,16 +1,44 @@
 import { createBashToolDefinition, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
+import { constants } from "node:fs";
 import { lstat, open, realpath, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { blockedPrompt, hasCredential, parseCommand, parseGit, protectedName, sensitiveName } from "./policy.ts";
+import { blockedPrompt, hasCredential, parseCommand, parseGit, protectedName, sensitiveName, sourceRisks } from "./policy.ts";
 import { secretGet } from "./secrets.ts";
 
 const deny = (reason: string) => `bash-secure: ${reason}.`;
 const sqliteHeader = Buffer.from("SQLite format 3\0");
 const gitExec = promisify(execFile);
+const skillDir = dirname(fileURLToPath(import.meta.url));
+const maxScriptBytes = 1024 * 1024;
+
+async function reviewSource(name: string, cwd: string, program: string): Promise<string> {
+  const root = await realpath(cwd);
+  const path = resolve(root, name);
+  const location = relative(root, path);
+  const installed = await realpath(skillDir);
+  if ((location === ".." || location.startsWith(`..${sep}`) || isAbsolute(location)) && dirname(path) !== installed) {
+    throw new Error(deny("Scripts must be in the workspace or Bash Secure directory"));
+  }
+  if (program === "python3" && path !== join(installed, "live-terminal.py")) throw new Error(deny("Only the Bash Secure Python smoke test is supported"));
+  // The installed credential tests contain mock data, not a credential store.
+  if (protectedName(path) && path !== join(installed, "secrets.test.ts")) throw new Error(deny("Protected script path"));
+  if (await realpath(path) !== path) throw new Error(deny("Cannot review a linked script"));
+  const entry = await lstat(path);
+  if (!entry.isFile() || entry.nlink !== 1 || entry.size > maxScriptBytes) throw new Error(deny("Script must be a regular file under 1 MiB"));
+  const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const source = Buffer.alloc(maxScriptBytes + 1);
+    const { bytesRead } = await handle.read(source, 0, source.length, 0);
+    if (bytesRead !== entry.size || source.subarray(0, bytesRead).includes(0)) throw new Error(deny("Cannot review script as text"));
+    return source.toString("utf8", 0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
 
 async function canonicalTarget(path: string): Promise<string> {
   try {
@@ -138,8 +166,13 @@ async function guardedGit([command, ...args]: string[], cwd: string, signal?: Ab
 }
 
 function runCommand(program: string, args: string[], cwd: string, options: Parameters<BashOperations["exec"]>[2]): ReturnType<BashOperations["exec"]> {
+  const env = program === "node" ? { ...process.env } : undefined;
+  if (env) {
+    delete env.NODE_OPTIONS;
+    delete env.NODE_PATH;
+  }
   return new Promise((resolve, reject) => {
-    const child = execFile(program, args, { cwd, encoding: "buffer", signal: options.signal,
+    const child = execFile(program, args, { cwd, env, encoding: "buffer", signal: options.signal,
       timeout: (options.timeout ?? 30) * 1000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
       if (stdout.length) options.onData(stdout);
       if (stderr.length) options.onData(stderr);
@@ -172,8 +205,23 @@ export default function (pi: ExtensionAPI) {
     ? configuredTimeout : 30_000;
   let pending = Promise.resolve();
 
+  function queue<T>(task: () => Promise<T>): Promise<T> {
+    const decision = pending.then(task);
+    pending = decision.then(() => {}, () => {});
+    return decision;
+  }
+
+  async function allowOnce(ctx: ExtensionContext, title: string, signal = ctx.signal): Promise<boolean> {
+    if (!ctx.hasUI || signal?.aborted) return false;
+    const expires = performance.now() + timeout;
+    const deadline = AbortSignal.timeout(timeout);
+    const approvalSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const choice = await ctx.ui.select(title, ["Deny", "Allow once"], { blockedKind: "permission", signal: approvalSignal, timeout });
+    return choice === "Allow once" && !approvalSignal.aborted && performance.now() < expires;
+  }
+
   function authorize(command: string, cwd: string, ctx: ExtensionContext, signal = ctx.signal) {
-    const decision = pending.then(async (): Promise<BashOperations> => {
+    return queue(async (): Promise<BashOperations> => {
       signal?.throwIfAborted();
       const action = parseCommand(command);
       if (!action) throw new Error(deny("Protected or unsupported command"));
@@ -181,17 +229,15 @@ export default function (pi: ExtensionAPI) {
         throw new Error(deny("Stored credentials are supported only on macOS and native Windows"));
       }
       const path = action.file && await shellFile(action.file, cwd, action.remove);
-      if (action.reason) {
+      const files = action.scripts ?? [];
+      const readSources = () => Promise.all(files.map((file) => reviewSource(file, cwd, action.args[0])));
+      const sources = files.length ? await readSources() : [];
+      const risks = [...new Set([action.inline ?? "", ...sources].flatMap(sourceRisks))];
+      const reason = action.reason ?? (risks.length ? `Source review flagged ${risks.join("; ")}` : undefined);
+      if (reason) {
         if (!ctx.hasUI) throw new Error(deny("Interactive approval required"));
-        const deadline = AbortSignal.timeout(timeout);
-        const approvalSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-        const expires = performance.now() + timeout;
-        const choice = await ctx.ui.select(
-          `bash-secure: ${action.reason}\nWorking directory: ${display(cwd)}\nCommand: ${display(command)}`,
-          ["Deny", "Allow once"],
-          { blockedKind: "permission", signal: approvalSignal, timeout },
-        );
-        if (choice !== "Allow once" || approvalSignal.aborted || performance.now() >= expires) {
+        const shownCommand = action.inline !== undefined ? "node --eval (inline source withheld)" : display(command);
+        if (!await allowOnce(ctx, `bash-secure: ${reason}\nWorking directory: ${display(cwd)}\nCommand: ${shownCommand}`, signal)) {
           throw new Error(deny("Cancelled or not approved"));
         }
       }
@@ -199,6 +245,9 @@ export default function (pi: ExtensionAPI) {
         // Ignore Pi's shell prefix: execute only the literal argument vector that was reviewed.
         options.signal?.throwIfAborted();
         if (action.file) await shellFile(action.file, cwd, action.remove);
+        if (files.length && (await readSources()).some((source, i) => source !== sources[i])) {
+          throw new Error(deny("Script changed after review; rerun the command"));
+        }
         options.signal?.throwIfAborted();
         if (action.remove) {
           await unlink(path!);
@@ -224,14 +273,12 @@ export default function (pi: ExtensionAPI) {
         return runCommand(program, args, cwd, options);
       } };
     });
-    pending = decision.then(() => {}, () => {});
-    return decision;
   }
 
   const bash = createBashToolDefinition(process.cwd());
   pi.registerTool({
     ...bash,
-    description: "Run a literal guarded command: pwd, ls, rm FILE, read-only sqlite3 FILE 'SELECT ...', git pull/status/add/commit/push/clone (approval required), ssh HOST, curl URL, or curl --secret ALIAS HTTPS_URL (macOS/Windows, status only). No shell expansion, scripts, pipes, or redirects.",
+    description: "Run a literal guarded command: pwd, ls, rm FILE, read-only sqlite3 FILE 'SELECT ...', git pull/status/add/commit/push/clone (approval required), ssh HOST, curl URL, curl --secret ALIAS HTTPS_URL (macOS/Windows, status only), or source-reviewed Node scripts/tests and the Bash Secure Python smoke test. No shell expansion, pipes, or redirects.",
     async execute(id, params, signal, onUpdate, ctx) {
       const operations = await authorize(params.command, ctx.cwd, ctx, signal);
       return createBashToolDefinition(ctx.cwd, { operations, exposeSessionEnvironment: false }).execute(id, params, signal, onUpdate, ctx);
@@ -250,9 +297,15 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  pi.on("input", (event, ctx) => {
+  pi.on("input", async (event, ctx) => {
     if (!blockedPrompt(event.text)) return;
-    ctx.ui.notify(deny("Prompt withheld; remove the credential, connection string, or raw SQL and resubmit"), "warning");
+    const signal = ctx.signal;
+    const approved = await queue(() => allowOnce(ctx,
+      "bash-secure: Possible credential or raw SQL. Send the original prompt to the model? It may be saved in session history.",
+      signal,
+    )).catch(() => false);
+    if (approved) return;
+    ctx.ui.notify(deny("Prompt withheld; cancelled or not approved"), "warning");
     return { action: "handled" };
   });
 
