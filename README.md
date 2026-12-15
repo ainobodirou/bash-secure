@@ -1,4 +1,4 @@
-# bash-secure
+# Bash-Secure
 
 Bash-secure is an extension for Pi harness that guards agents from executing malicious bash commands:
 
@@ -32,10 +32,10 @@ export { default } from "../skills/bash-secure/index.ts";
 ```
 
 
-## GET Requests with secrets - macOS keychain & Windows credential manager
+# GET Requests with secrets - macOS keychain & Windows credential manager
 
 For using the secrets securely, for example, supplying a bearer token for a curl web request:
-# On macOS:
+## On macOS:
 
  Create a generic password in Keychain Access:
  - Item name: bash-secure:https://api.example.com
@@ -50,7 +50,7 @@ For using the secrets securely, for example, supplying a bearer token for a curl
 
  If you approve, Pi sends the token only to that HTTPS origin, follows no redirects, and shows only the HTTP status. The token never appears in the command or its output. 
 
-# On Windows: open Credential Manager → Windows Credentials → Add a generic credential. Enter:
+## On Windows: open Credential Manager → Windows Credentials → Add a generic credential. Enter:
 
 Open Credential Manager → Windows Credentials → Add a generic credential. Enter:
  - Internet or network address: bash-secure:https://api.example.com/test-api
