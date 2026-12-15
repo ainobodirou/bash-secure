@@ -6,12 +6,12 @@ The guard allows:
 * 'pwd' & 'ls',
 * Read-only SQL queries
 * Ordinary file removal
-* Fast-forward Git pulls
+* Git commands from user input
 
 The guard requires one-time approval for:
-* Git pulls
-* SSH connections
-* HTTP(S) requests
+* Git commands executed by agent
+* Establishing SSH connections
+* Sending HTTP(S) requests
 
 Denial or timeout cancels the command. Bash-secure also recognized sensitive files such as environment or settings files, database dumps and deletions, recognized backups - access cannot be unlocked by approval and unsupported shell forms are denied.
 
