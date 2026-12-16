@@ -51,6 +51,7 @@ export function sensitiveName(path: string): boolean {
 
 type Action = {
   args: string[];
+  gitDirectory?: string;
   reason?: string;
   file?: string;
   remove?: true;
@@ -77,6 +78,18 @@ function literalArgs(raw: string, program: string): string[] | undefined {
 export function parseGit(raw: string): string[] | undefined {
   if (raw.includes("\0") || hasCredential(raw)) return;
   return literalArgs(raw, "git");
+}
+
+export function parseManualDirectory(raw: string) {
+  if (/[\r\n\x00]/.test(raw) || hasCredential(raw)) return;
+  const verb = /^(cd|mkdir|rmdir)\b/.exec(raw.trim())?.[1];
+  if (!verb) return;
+  const words = literalArgs(raw, verb);
+  if (!words) return;
+  const recursive = verb === "mkdir" && words[0] === "-p";
+  const args = recursive ? words.slice(1) : words;
+  if (verb === "cd" && (!args.length || (args.length === 1 && args[0] === "-"))) return { verb, path: args[0], recursive };
+  if (args.length === 1 && /^(?!-)[^*?\[\]{}]+$/.test(args[0])) return { verb, path: args[0], recursive };
 }
 
 const sourceFile = /^(?!-)[^*?\[\]{}]+\.(?:[cm]?[jt]s)$/i;
@@ -137,9 +150,33 @@ export function supportedAgentGit([command, ...args]: string[]): boolean {
 export function parseCommand(raw: string): Action | undefined {
   if (/[\r\n\x00]/.test(raw) || hasCredential(raw)) return;
   const command = raw.trim();
-  if (command === "pwd" || command === "ls") return { args: [command] };
+  if (command === "pwd") return { args: [command] };
+  const ls = literalArgs(command, "ls");
+  if (ls) {
+    const paths = ls[0] === "-a" ? ls.slice(1) : ls;
+    if (paths.length === 0 || (paths.length === 1 && /^(?!-)[^*?\[\]{}]+$/.test(paths[0]))) return { args: ["ls", ...ls] };
+  }
+  const pi = literalArgs(command, "pi");
+  if (pi) {
+    const [verb, source, scope] = pi;
+    const packageSource = /^(?:npm:(?:@[\w.-]+\/)?[a-z\d][\w.-]*(?:@[\w.^~+-]+)?|(?:git:(?:https:\/\/)?|https:\/\/)[a-z\d][\w.-]*\/\S+)$/i;
+    if (verb === "update" && (
+      (pi.length === 2 && (source === "--extensions" || packageSource.test(source))) ||
+      (pi.length === 3 && source === "--extension" && packageSource.test(scope)))) {
+      return { args: ["pi", ...pi], reason: "Update Pi packages (may run package code)" };
+    }
+    if (verb === "install" && packageSource.test(source) && (pi.length === 2 || (pi.length === 3 && ["--local", "-l"].includes(scope)))) {
+      return { args: ["pi", ...pi], reason: "Install Pi package (may run package code)" };
+    }
+  }
   const git = parseGit(command);
-  if (git && supportedAgentGit(git)) return { args: ["git", ...git], reason: `Git ${git[0]}` };
+  if (git) {
+    const [flag, directory] = git;
+    if (flag !== "-C" && supportedAgentGit(git)) return { args: ["git", ...git], reason: `Git ${git[0]}` };
+    if (flag === "-C" && directory && /^(?!-)[^*?\[\]{}]+$/.test(directory) && supportedAgentGit(git.slice(2))) {
+      return { args: ["git", ...git.slice(2)], gitDirectory: directory, reason: `Git ${git[2]}` };
+    }
+  }
   const development = developmentCommand(command);
   if (development) return development;
   const curl = /^curl[ \t]+(?:(?:--secret|--keychain)[ \t]+([a-z0-9][a-z0-9_.-]{0,63})[ \t]+)?(https?:\/\/[^\s'"`$\\|;&<>]+)$/i.exec(command);

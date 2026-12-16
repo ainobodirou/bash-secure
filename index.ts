@@ -1,12 +1,12 @@
 import { createBashToolDefinition, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { lstat, open, realpath, unlink } from "node:fs/promises";
+import { access, lstat, mkdir, open, realpath, rmdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { blockedPrompt, hasCredential, parseCommand, parseGit, protectedName, sensitiveName, sourceRisks } from "./policy.ts";
+import { blockedPrompt, hasCredential, parseCommand, parseGit, parseManualDirectory, protectedName, sensitiveName, sourceRisks } from "./policy.ts";
 import { secretGet } from "./secrets.ts";
 
 const deny = (reason: string) => `bash-secure: ${reason}.`;
@@ -165,7 +165,7 @@ async function guardedGit([command, ...args]: string[], cwd: string, signal?: Ab
   }
 }
 
-function runCommand(program: string, args: string[], cwd: string, options: Parameters<BashOperations["exec"]>[2]): ReturnType<BashOperations["exec"]> {
+function runCommand(program: string, args: string[], cwd: string, options: Parameters<BashOperations["exec"]>[2], checkOutput = false): ReturnType<BashOperations["exec"]> {
   const env = program === "node" ? { ...process.env } : undefined;
   if (env) {
     delete env.NODE_OPTIONS;
@@ -174,6 +174,11 @@ function runCommand(program: string, args: string[], cwd: string, options: Param
   return new Promise((resolve, reject) => {
     const child = execFile(program, args, { cwd, env, encoding: "buffer", signal: options.signal,
       timeout: (options.timeout ?? 30) * 1000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+      if (checkOutput && hasCredential(`${stdout}\n${stderr}`)) {
+        options.onData(Buffer.from(deny("Git output withheld: possible credential")));
+        resolve({ exitCode: 1 });
+        return;
+      }
       if (stdout.length) options.onData(stdout);
       if (stderr.length) options.onData(stderr);
       if (error && typeof error.code !== "number") reject(error);
@@ -220,11 +225,24 @@ export default function (pi: ExtensionAPI) {
     return choice === "Allow once" && !approvalSignal.aborted && performance.now() < expires;
   }
 
-  function authorize(command: string, cwd: string, ctx: ExtensionContext, signal = ctx.signal) {
+  async function checkManualCwd(cwd: string) {
+    if (await realpath(cwd) !== cwd) throw new Error(deny("Manual directory changed; run cd again"));
+  }
+
+  function authorize(command: string, cwd: string, ctx: ExtensionContext, signal = ctx.signal, verifyManualCwd = false) {
     return queue(async (): Promise<BashOperations> => {
       signal?.throwIfAborted();
+      if (verifyManualCwd) await checkManualCwd(cwd);
       const action = parseCommand(command);
       if (!action) throw new Error(deny("Protected or unsupported command"));
+      if (action.gitDirectory) {
+        const path = resolve(cwd, action.gitDirectory);
+        if (protectedName(path) || hasCredential(path)) throw new Error(deny("Protected Git directory"));
+        cwd = await realpath(path);
+        if (protectedName(cwd) || hasCredential(cwd) || !(await lstat(cwd)).isDirectory()) {
+          throw new Error(deny("Protected or unsupported Git directory"));
+        }
+      }
       if (action.secret && process.platform !== "darwin" && process.platform !== "win32") {
         throw new Error(deny("Stored credentials are supported only on macOS and native Windows"));
       }
@@ -262,7 +280,16 @@ export default function (pi: ExtensionAPI) {
           return { exitCode: status >= 200 && status < 300 ? 0 : 1 };
         }
         const [program, ...args] = action.args;
+        if (program === "ls") {
+          const all = args[0] === "-a";
+          const path = resolve(cwd, args[all ? 1 : 0] ?? ".");
+          if (protectedName(path)) throw new Error(deny("Protected directory"));
+          const target = await realpath(path);
+          if (protectedName(target) || !(await lstat(target)).isDirectory()) throw new Error(deny("Protected or unsupported directory"));
+          return runCommand(program, ["-q", ...(all ? ["-a"] : []), "--", target], cwd, options);
+        }
         if (program === "git") {
+          if (action.gitDirectory && await realpath(cwd) !== cwd) throw new Error(deny("Git directory changed after approval"));
           options.onData(Buffer.from(await guardedGit(args, cwd, options.signal)));
           return { exitCode: 0 };
         }
@@ -278,20 +305,53 @@ export default function (pi: ExtensionAPI) {
   const bash = createBashToolDefinition(process.cwd());
   pi.registerTool({
     ...bash,
-    description: "Run a literal guarded command: pwd, ls, rm FILE, read-only sqlite3 FILE 'SELECT ...', git pull/status/add/commit/push/clone (approval required), ssh HOST, curl URL, curl --secret ALIAS HTTPS_URL (macOS/Windows, status only), or source-reviewed Node scripts/tests and the Bash Secure Python smoke test. No shell expansion, pipes, or redirects.",
+    description: "Run a literal guarded command: pwd, ls [-a] [DIR], rm FILE, read-only sqlite3 FILE 'SELECT ...', git [-C DIR] pull/status/add/commit/push/clone (approval required), pi update --extensions or pi update/install SOURCE (npm:/git:/HTTPS, approval required), ssh HOST, curl URL, curl --secret ALIAS HTTPS_URL (macOS/Windows, status only), or source-reviewed Node scripts/tests and the Bash Secure Python smoke test. No shell expansion, pipes, or redirects.",
     async execute(id, params, signal, onUpdate, ctx) {
       const operations = await authorize(params.command, ctx.cwd, ctx, signal);
       return createBashToolDefinition(ctx.cwd, { operations, exposeSessionEnvironment: false }).execute(id, params, signal, onUpdate, ctx);
     },
   });
 
+  // Keep manual navigation separate from Pi's project trust and the agent's working directory.
+  let manualCwd: string | undefined;
+  let previousCwd: string | undefined;
   pi.on("user_bash", async (event, ctx) => {
     // Returning a result would make Pi record the original command, including the credential.
     if (hasCredential(event.command)) throw new Error(deny("Manual command withheld: possible credential"));
+    const cwd = manualCwd ?? event.cwd;
+    const directory = parseManualDirectory(event.command);
+    if (directory) {
+      const { verb, path: requested, recursive } = directory;
+      try {
+        const name = requested === "-" ? previousCwd : requested ?? homedir();
+        if (!name) throw new Error(deny("No previous manual directory"));
+        const path = resolve(cwd, name === "~" || name.startsWith("~/") ? join(homedir(), name.slice(1)) : name);
+        if (protectedName(path) || hasCredential(path)) throw new Error(deny("Protected directory"));
+        const target = await (verb === "mkdir" ? canonicalTarget(path) : realpath(path));
+        if (protectedName(target) || hasCredential(target)) throw new Error(deny("Protected directory"));
+        if (verb === "cd") {
+          if (!(await lstat(target)).isDirectory()) throw new Error(deny("Not a directory"));
+          await access(target, constants.X_OK);
+          previousCwd = cwd;
+          manualCwd = target;
+        } else if (verb === "mkdir") await mkdir(path, { recursive });
+        else {
+          if (target === await realpath(cwd)) throw new Error(deny("Cannot remove the current directory"));
+          await rmdir(path);
+        }
+        return { result: { output: verb === "cd" ? `${target}\n` : "", exitCode: 0, cancelled: false, truncated: false } };
+      } catch (error) {
+        const failure = error as NodeJS.ErrnoException;
+        return { result: { output: failure.code ? `${verb}: ${failure.code}` : failure.message, exitCode: 1, cancelled: false, truncated: false } };
+      }
+    }
     const git = parseGit(event.command);
-    if (git) return { operations: { exec: (_command, _cwd, options) => runCommand("git", git, event.cwd, options) } };
     try {
-      return { operations: await authorize(event.command, event.cwd, ctx) };
+      if (git) {
+        if (manualCwd) await checkManualCwd(cwd);
+        return { operations: { exec: (_command, _cwd, options) => runCommand("git", git, cwd, options, true) } };
+      }
+      return { operations: await authorize(event.command, cwd, ctx, ctx.signal, manualCwd !== undefined) };
     } catch (error) {
       return { result: { output: (error as Error).message, exitCode: undefined, cancelled: true, truncated: false } };
     }

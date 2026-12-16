@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as tcpServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -117,6 +117,48 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
     return result;
   };
 
+  for (const [i, [command, output]] of [
+    ['mkdir -p "work tree/empty"', ""], ['cd "work tree"', "work tree"],
+    ["pwd", "work tree"], ["git rev-parse --show-prefix", "work tree/"],
+    ["rmdir empty", ""], ["agent-test: pwd", "checkout"], ["cd", temp.split("/").at(-1)!],
+    ["cd -", "work tree"], ["cd ..", "checkout"], ['rmdir "work tree"', ""],
+  ].entries()) {
+    const id = `manual-directory-${i}`;
+    bash(id, command, i % 2 === 0);
+    const result = await bashResult(id);
+    assert.equal(result.exitCode, 0, JSON.stringify(result));
+    assert.equal(result.cancelled, false);
+    assert.ok(result.output.trim().endsWith(output), JSON.stringify(result));
+    noDialog();
+  }
+  symlinkSync(".git", file("directory-alias"));
+  for (const [i, command] of ["cd missing", "cd .git", "cd directory-alias", "mkdir .ssh", "mkdir -p directory-alias/new", "rmdir ."].entries()) {
+    const id = `manual-directory-failed-${i}`;
+    bash(id, command);
+    const result = await bashResult(id);
+    assert.equal(result.exitCode, 1, JSON.stringify(result));
+    assert.equal(result.cancelled, false);
+    noDialog();
+  }
+  bash("agent-cd", "agent-test: cd ..");
+  assert.equal((await bashResult("agent-cd")).cancelled, true);
+
+  writeFileSync(file(".hidden-note"), "not listed as content");
+  bash("ls-all", `agent-test: ls -a "${cwd}"`);
+  const listing = await bashResult("ls-all");
+  assert.match(listing.output, /\.hidden-note/);
+  assert.doesNotMatch(listing.output, /not listed as content/);
+  noDialog();
+  for (const [i, path] of [".git", "directory-alias", "ordinary.txt"].entries()) {
+    bash(`ls-blocked-${i}`, `ls -a ${path}`);
+    const response = await reply(`ls-blocked-${i}`);
+    assert.equal(response.success, false);
+    assert.match(response.error, /Protected (?:or unsupported )?directory/);
+    noDialog();
+  }
+  await decide("pi-update-no", "agent-test: pi update --extensions", false);
+  await decide("pi-install-no", "pi install npm:@example/skills", false);
+
   writeFileSync(file("review.test.mjs"), 'import { test } from "node:test"; test("clean fixture", () => {});');
   bash("clean-node-test", "node --test review.test.mjs");
   assert.equal((await bashResult("clean-node-test")).exitCode, 0);
@@ -186,6 +228,18 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
   assert.equal((await decide("git-yes", "agent-test: git pull", true)).exitCode, 0);
   assert.equal(read("tracked.txt"), "v2");
 
+  writeFileSync(join(remote, "only-origin.txt"), "alternate Git working directory fixture");
+  const alternateStatus = "agent-test: git -C ../origin status --short";
+  await decide("git-directory-no", alternateStatus, false);
+  bash("git-directory-yes", alternateStatus);
+  const directoryApproval = await dialog();
+  assert.ok(directoryApproval.title.includes(`Working directory: ${JSON.stringify(realpathSync(remote))}`));
+  choose(directoryApproval.id, true);
+  assert.match((await bashResult("git-directory-yes")).output, /\?\? only-origin\.txt/);
+  bash("git-directory-protected", "agent-test: git -C directory-alias status");
+  assert.match((await bashResult("git-directory-protected")).output, /Protected or unsupported Git directory/);
+  noDialog();
+
   writeFileSync(file("agent.txt"), "agent fixture");
   for (const [i, command] of ["git status --short", "git add agent.txt", 'git commit -m "agent Git commit"',
     "git push publish main", `git clone ${publish} agent-clone`].entries()) {
@@ -215,6 +269,13 @@ test("live Pi RPC: manual commands, fail-closed decisions, FIFO, and prompt inte
   const diff = await bashResult("manual-diff");
   assert.equal(diff.exitCode, 0, diff.output);
   assert.match(diff.output, /\+review this diff/);
+  noDialog();
+  writeFileSync(file("manual-clone/manual.txt"), "password=FAKE_MANUAL_DIFF\n");
+  bash("manual-diff-sensitive", 'git -C "manual-clone" diff HEAD');
+  const withheld = await bashResult("manual-diff-sensitive");
+  assert.equal(withheld.exitCode, 1);
+  assert.match(withheld.output, /possible credential/);
+  assert.doesNotMatch(withheld.output, /FAKE_MANUAL_DIFF/);
   noDialog();
   bash("agent-diff", "agent-test: git diff HEAD");
   assert.equal((await bashResult("agent-diff")).cancelled, true);
